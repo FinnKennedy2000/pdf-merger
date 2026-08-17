@@ -76,6 +76,10 @@ async def _docx_to_pdf(source: Path, dest_dir: Path) -> Path:
     except asyncio.TimeoutError:
         proc.kill()
         raise RuntimeError(f"LibreOffice conversion timed out for {source.name}")
+    finally:
+        # The profile is single-use; without this it accumulates in /tmp for the
+        # container's lifetime (the session sweeper only walks TEMP_DIR).
+        shutil.rmtree(lo_profile, ignore_errors=True)
 
     if proc.returncode != 0:
         raise RuntimeError(

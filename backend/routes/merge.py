@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
+import fitz
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -48,6 +49,9 @@ async def merge(req: MergeRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Merge failed: {str(e)}")
 
+    with fitz.open(raw_merged) as merged_doc:
+        page_count = merged_doc.page_count
+
     # Compress
     try:
         result = compress_to_target(raw_merged)
@@ -60,7 +64,7 @@ async def merge(req: MergeRequest):
         "size_bytes": result["size_bytes"],
         "passes_applied": result["passes_applied"],
         "compressed_to_target": result["compressed_to_target"],
-        "pages": len(ordered_paths),
+        "pages": page_count,
     }
     session_store.add_job(req.session_id, job_id, job_record)
 
@@ -68,7 +72,7 @@ async def merge(req: MergeRequest):
         "job_id": job_id,
         "size_bytes": result["size_bytes"],
         "size_mb": round(result["size_bytes"] / 1024 / 1024, 2),
-        "pages": len(ordered_paths),
+        "pages": page_count,
         "compressed_to_target": result["compressed_to_target"],
         "passes_applied": result["passes_applied"],
     }

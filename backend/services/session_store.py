@@ -1,13 +1,21 @@
 import json
+import re
 import time
-import uuid
 from pathlib import Path
 from typing import Optional
 
+from fastapi import HTTPException
+
 from config import TEMP_DIR
+
+# Session IDs come from the client (crypto.randomUUID) and are used directly as a
+# directory name, so anything outside this set could escape TEMP_DIR.
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _session_dir(session_id: str) -> Path:
+    if not _SESSION_ID_RE.match(session_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid session ID")
     return TEMP_DIR / session_id
 
 

@@ -6,7 +6,7 @@ from typing import List
 from fastapi import APIRouter, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
-from config import ALLOWED_EXTS, IMAGE_EXTS
+from config import ALLOWED_EXTS
 from services import session_store
 from services.converter import convert_to_pdf
 from services.thumbnailer import generate_thumbnail
@@ -22,7 +22,7 @@ async def upload_files(
     if not x_session_id:
         raise HTTPException(status_code=400, detail="X-Session-ID header required")
 
-    meta = session_store.get_or_create(x_session_id)
+    session_store.get_or_create(x_session_id)
     sdir = session_store.session_dir(x_session_id)
 
     results = []
@@ -71,7 +71,7 @@ async def _process_single_file(
     record = {
         "id": file_id,
         "filename": original_name,
-        "type": _file_type_label(ext),
+        "type": ext.lstrip(".").upper(),
         "thumbnail_url": f"/thumbnail/{session_id}/{file_id}",
         "converted_pdf": str(converted_pdf),
     }
@@ -105,9 +105,3 @@ async def _process_zip(zip_path: Path, sdir: Path, session_id: str) -> list:
                 results.append(record)
 
     return results
-
-
-def _file_type_label(ext: str) -> str:
-    if ext in IMAGE_EXTS:
-        return ext.lstrip(".").upper()
-    return ext.lstrip(".").upper()
