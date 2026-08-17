@@ -8,39 +8,104 @@
   <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5319019646481317" crossorigin="anonymous"></script>
 </head>
 <body>
-  <button class="theme-toggle" id="theme-toggle" onclick="toggleTheme()">🌙 Dark</button>
-  <div class="container">
-    <header>
-      <h1>PDF Merger</h1>
-      <p class="subtitle">Combine PDFs, images, and Word docs into one optimised PDF</p>
+  <div class="pm-app" id="app" data-state="empty">
+
+    <header class="pm-head">
+      <h1 id="pm-title">PDF Merger</h1>
+      <p class="pm-sub" id="pm-sub">Drop in PDFs, photos and Word docs. They come back out as one tidy, compressed PDF.</p>
     </header>
 
-    <div id="drop-zone" class="drop-zone">
-      <input type="file" id="file-input" multiple accept=".pdf,.doc,.docx,.rtf,.jpg,.jpeg,.png,.gif,.webp,.tif,.tiff,.zip" hidden />
-      <div class="drop-icon">📎</div>
-      <p class="drop-label">Drop files here or <button class="link-btn" onclick="document.getElementById('file-input').click()">click to upload</button></p>
-      <p class="drop-hint">Supports PDF, DOC, DOCX, RTF, JPG, PNG, GIF, WEBP, TIFF, ZIP</p>
-    </div>
-
-    <div id="warning-banner" class="warning-banner hidden">
-      ⚠️ Could not compress to under 5 MB. Output is <span id="warning-size"></span>.
-    </div>
-
-    <div id="file-list" class="file-list hidden">
-      <div class="file-list-header">
-        <span class="file-count" id="file-count">0 files</span>
-        <span class="drag-hint">☰ drag cards to reorder</span>
+    <!-- Error callout — replaces the browser alert() -->
+    <div class="pm-alert pm-alert-error hidden" id="error-callout" role="alert">
+      <span class="pm-alert-icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></svg>
+      </span>
+      <div style="flex:1;">
+        <div class="pm-alert-title" id="error-title">That didn't work</div>
+        <div class="pm-alert-body" id="error-body"></div>
+        <div class="pm-alert-actions">
+          <button class="pm-btn pm-btn-sm" id="error-retry">Try again</button>
+          <button class="pm-ghost pm-ghost-sm" id="error-dismiss">Dismiss</button>
+        </div>
       </div>
-      <div id="cards" class="cards"></div>
     </div>
 
-    <div id="actions" class="actions hidden">
-      <button id="merge-btn" class="merge-btn" onclick="mergeFiles()">
-        <span id="merge-label">Merge &amp; Download PDF</span>
-        <span id="merge-spinner" class="spinner hidden"></span>
-      </button>
-      <button class="clear-btn" onclick="clearAll()">Clear all</button>
+    <!-- Merging banner -->
+    <div class="pm-alert pm-alert-busy hidden" id="merging-banner" aria-live="polite">
+      <span class="pm-spinner-lg"></span>
+      <div>
+        <div class="pm-alert-title">Merging…</div>
+        <div class="pm-alert-body">Your download will start on its own.</div>
+      </div>
     </div>
+
+    <!-- Over-target warning -->
+    <div class="pm-alert pm-alert-warn hidden" id="warning-banner" role="status">
+      <span class="pm-alert-icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"></path><path d="M12 9v4"></path><path d="M12 17h.01"></path></svg>
+      </span>
+      <div>
+        <div class="pm-alert-title">Couldn't get under 5 MB</div>
+        <div class="pm-alert-body">Your PDF is <span id="warning-size"></span>. Removing large photos will bring it down.</div>
+      </div>
+    </div>
+
+    <!-- Drop zone: big when empty, pill once files are staged -->
+    <div class="pm-drop pm-drop-big" id="drop-big">
+      <div class="pm-drop-blob pm-drop-blob-a"></div>
+      <div class="pm-drop-blob pm-drop-blob-b"></div>
+      <div class="pm-drop-big-inner">
+        <div class="pm-drop-icon" id="drop-big-icon">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13.234 20.252 21 12.3a3.5 3.5 0 0 0-4.95-4.95l-8.486 8.486a5.5 5.5 0 0 0 7.778 7.778l1.06-1.06"></path></svg>
+        </div>
+        <div>
+          <p class="pm-drop-title" id="drop-big-title">Drop your files in here</p>
+          <p class="pm-drop-note" id="drop-big-note">or <u>pick them from your computer</u></p>
+        </div>
+        <div class="pm-types">
+          <span class="pm-type">pdf</span><span class="pm-type">doc</span><span class="pm-type">docx</span>
+          <span class="pm-type">rtf</span><span class="pm-type">jpg</span><span class="pm-type">png</span>
+          <span class="pm-type">gif</span><span class="pm-type">webp</span><span class="pm-type">tiff</span>
+          <span class="pm-type">zip</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="pm-drop pm-drop-pill" id="drop-pill">
+      <div class="pm-drop-icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg>
+      </div>
+      <div>
+        <div class="pm-drop-pill-title" id="drop-pill-title">Add more files</div>
+        <div class="pm-drop-pill-sub">Drop them anywhere on the page</div>
+      </div>
+    </div>
+
+    <input type="file" id="file-input" multiple hidden
+           accept=".pdf,.doc,.docx,.rtf,.jpg,.jpeg,.png,.gif,.webp,.tif,.tiff,.zip" />
+
+    <div class="pm-list hidden" id="file-list">
+      <div class="pm-list-head">
+        <h6 id="file-count">0 files</h6>
+        <span class="pm-hint">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6" r="1"></circle><circle cx="9" cy="12" r="1"></circle><circle cx="9" cy="18" r="1"></circle><circle cx="15" cy="6" r="1"></circle><circle cx="15" cy="12" r="1"></circle><circle cx="15" cy="18" r="1"></circle></svg>
+          drag to reorder
+        </span>
+      </div>
+      <div class="pm-cards" id="cards"></div>
+    </div>
+
+    <div class="pm-actions hidden" id="actions">
+      <button class="pm-btn" id="merge-btn">
+        <span id="merge-spinner" class="pm-btn-spinner hidden"></span>
+        <svg id="merge-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></svg>
+        <span id="merge-label">Merge &amp; download</span>
+      </button>
+      <button class="pm-ghost" id="clear-btn">Clear all</button>
+    </div>
+
+    <p class="pm-foot hidden" id="foot">We'll squeeze the result under 5 MB where we can.</p>
+
   </div>
 
   <script src="app.js"></script>

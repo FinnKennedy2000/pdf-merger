@@ -3,78 +3,127 @@ const API_BASE = (window.location.hostname === 'localhost' || window.location.ho
   ? 'http://localhost:8000'
   : '/api';  // Vercel rewrite proxies /api/* to Railway
 
-// ── Theme ─────────────────────────────────────────────────────────────────────
-(function () {
-  const saved = localStorage.getItem('theme') ||
-    (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-  applyTheme(saved);
-})();
-
-function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme);
-  const btn = document.getElementById('theme-toggle');
-  if (btn) btn.textContent = theme === 'dark' ? '☀️ Light' : '🌙 Dark';
-  localStorage.setItem('theme', theme);
-}
-
-function toggleTheme() {
-  const current = document.documentElement.getAttribute('data-theme');
-  applyTheme(current === 'dark' ? 'light' : 'dark');
-}
-
 // ── Session ───────────────────────────────────────────────────────────────────
 let sessionId = localStorage.getItem('pdfMergerSession') || crypto.randomUUID();
 localStorage.setItem('pdfMergerSession', sessionId);
 
 // ── State ─────────────────────────────────────────────────────────────────────
-let fileOrder = [];        // array of file IDs in current order
-let fileRegistry = {};     // id → { id, filename, type, thumbnail_url }
+let fileOrder = [];        // file IDs in current order
+let fileRegistry = {};     // id → { id, filename, type, thumbnail_url, pending?, size? }
+let uiState = 'empty';     // empty | uploading | staged | merging | done
+let lastResult = null;     // last successful /merge response
+const sizeByName = {};     // filename → bytes, from the browser File objects
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
-const dropZone     = document.getElementById('drop-zone');
-const fileInput    = document.getElementById('file-input');
-const cardsCont    = document.getElementById('cards');
-const fileList     = document.getElementById('file-list');
-const actions      = document.getElementById('actions');
-const fileCountEl  = document.getElementById('file-count');
-const mergeBtn     = document.getElementById('merge-btn');
-const mergeLabel   = document.getElementById('merge-label');
-const mergeSpinner = document.getElementById('merge-spinner');
+const app           = document.getElementById('app');
+const titleEl       = document.getElementById('pm-title');
+const subEl         = document.getElementById('pm-sub');
+const dropBig       = document.getElementById('drop-big');
+const dropPill      = document.getElementById('drop-pill');
+const dropBigTitle  = document.getElementById('drop-big-title');
+const dropBigNote   = document.getElementById('drop-big-note');
+const dropBigIcon   = document.getElementById('drop-big-icon');
+const fileInput     = document.getElementById('file-input');
+const cardsCont     = document.getElementById('cards');
+const fileList      = document.getElementById('file-list');
+const actions       = document.getElementById('actions');
+const foot          = document.getElementById('foot');
+const fileCountEl   = document.getElementById('file-count');
+const mergeBtn      = document.getElementById('merge-btn');
+const mergeLabel    = document.getElementById('merge-label');
+const mergeIcon     = document.getElementById('merge-icon');
+const mergeSpinner  = document.getElementById('merge-spinner');
 const warningBanner = document.getElementById('warning-banner');
 const warningSizeEl = document.getElementById('warning-size');
+const mergingBanner = document.getElementById('merging-banner');
+const errorCallout  = document.getElementById('error-callout');
+const errorRetry    = document.getElementById('error-retry');
+const errorTitle    = document.getElementById('error-title');
+const errorBody     = document.getElementById('error-body');
 
-// ── Drop zone events ──────────────────────────────────────────────────────────
-dropZone.addEventListener('dragover', e => {
-  e.preventDefault();
-  dropZone.classList.add('dragover');
-});
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
-dropZone.addEventListener('drop', e => {
-  e.preventDefault();
-  dropZone.classList.remove('dragover');
-  uploadFiles(Array.from(e.dataTransfer.files));
-});
-dropZone.addEventListener('click', e => {
-  if (e.target !== fileInput) fileInput.click();
-});
-fileInput.addEventListener('change', () => {
-  uploadFiles(Array.from(fileInput.files));
-  fileInput.value = '';
+const CLIP_ICON = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13.234 20.252 21 12.3a3.5 3.5 0 0 0-4.95-4.95l-8.486 8.486a5.5 5.5 0 0 0 7.778 7.778l1.06-1.06"></path></svg>';
+const CLOUD_ICON = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 13v8"></path><path d="m8 17 4 4 4-4"></path><path d="M20 16.7A5 5 0 0 0 18 7h-1.26A8 8 0 1 0 4 14.9"></path></svg>';
+
+const CARD_ICONS = {
+  pdf: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z', 'M14 2v5h5', 'M16 13H8', 'M16 17H8', 'M10 9H8'],
+  doc: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z', 'M14 2v5h5', 'M16 13H8', 'M16 17H8'],
+  img: ['M3 3h18v18H3z', 'm21 15-5-5L5 21'],
+  clip: ['M13.234 20.252 21 12.3a3.5 3.5 0 0 0-4.95-4.95l-8.486 8.486a5.5 5.5 0 0 0 7.778 7.778l1.06-1.06'],
+};
+
+const IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'tif', 'tiff'];
+
+function cardIcon(type) {
+  const t = (type || '').toLowerCase();
+  let kind = 'clip';
+  if (t === 'pdf') kind = 'pdf';
+  else if (t === 'doc' || t === 'docx' || t === 'rtf') kind = 'doc';
+  else if (IMAGE_TYPES.includes(t)) kind = 'img';
+
+  const paths = CARD_ICONS[kind].map(d => `<path d="${d}"></path>`).join('');
+  const extra = kind === 'img' ? '<circle cx="9" cy="9" r="2"></circle>' : '';
+  return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round">${paths}${extra}</svg>`;
+}
+
+function fmtBytes(bytes) {
+  if (!bytes) return '';
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function escHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// ── Errors (inline callout, not alert()) ──────────────────────────────────────
+const pickFiles = () => fileInput.click();
+
+// What "Try again" does depends on what failed: re-picking files is right for a
+// failed upload, but a failed merge needs the merge retried.
+let retryAction = pickFiles;
+
+function showError(title, body, onRetry = pickFiles) {
+  errorTitle.textContent = title;
+  errorBody.textContent = body;
+  retryAction = onRetry;
+  errorRetry.textContent = onRetry === pickFiles ? 'Pick files' : 'Try again';
+  errorCallout.classList.remove('hidden');
+}
+
+function clearError() {
+  errorCallout.classList.add('hidden');
+}
+
+document.getElementById('error-dismiss').addEventListener('click', clearError);
+errorRetry.addEventListener('click', () => {
+  const action = retryAction;
+  clearError();
+  action();
 });
 
 // ── Upload ────────────────────────────────────────────────────────────────────
 async function uploadFiles(files) {
   if (!files.length) return;
+  clearError();
+
+  files.forEach(f => { sizeByName[f.name] = f.size; });
 
   const formData = new FormData();
   files.forEach(f => formData.append('files', f));
 
-  // Add placeholder cards while uploading
   const placeholderIds = files.map(f => {
     const pid = 'pending-' + crypto.randomUUID();
-    addPlaceholderCard(pid, f.name);
+    fileRegistry[pid] = { id: pid, filename: f.name, pending: true };
+    fileOrder.push(pid);
     return pid;
   });
+
+  setState('uploading');
 
   let uploaded;
   try {
@@ -89,38 +138,104 @@ async function uploadFiles(files) {
     }
     uploaded = await res.json();
   } catch (err) {
-    alert(`Upload error: ${err.message}`);
-    // Remove placeholders
-    placeholderIds.forEach(pid => {
-      fileOrder = fileOrder.filter(id => id !== pid);
-      delete fileRegistry[pid];
-    });
-    renderCards();
+    dropPlaceholders(placeholderIds);
+    showError("That upload didn't work", err.message);
+    setState(fileOrder.length ? 'staged' : 'empty');
     return;
   }
 
-  // Remove placeholders
-  placeholderIds.forEach(pid => {
-    fileOrder = fileOrder.filter(id => id !== pid);
-    delete fileRegistry[pid];
-  });
+  dropPlaceholders(placeholderIds);
 
-  // Register new files
   uploaded.forEach(f => {
-    fileRegistry[f.id] = f;
+    fileRegistry[f.id] = { ...f, size: sizeByName[f.filename] };
     fileOrder.push(f.id);
   });
 
-  renderCards();
+  setState(fileOrder.length ? 'staged' : 'empty');
 }
 
-function addPlaceholderCard(pid, filename) {
-  fileRegistry[pid] = { id: pid, filename, type: '...', thumbnail_url: null, pending: true };
-  fileOrder.push(pid);
-  renderCards();
+function dropPlaceholders(ids) {
+  ids.forEach(pid => {
+    fileOrder = fileOrder.filter(id => id !== pid);
+    delete fileRegistry[pid];
+  });
+}
+
+// ── Drop zone + window-wide drop ──────────────────────────────────────────────
+[dropBig, dropPill].forEach(zone => {
+  zone.addEventListener('click', () => fileInput.click());
+});
+
+fileInput.addEventListener('change', () => {
+  uploadFiles(Array.from(fileInput.files));
+  fileInput.value = '';
+});
+
+let dragDepth = 0;
+
+function activeZone() {
+  return uiState === 'empty' ? dropBig : dropPill;
+}
+
+function isFileDrag(e) {
+  return Array.from(e.dataTransfer?.types || []).includes('Files');
+}
+
+window.addEventListener('dragenter', e => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  const n = e.dataTransfer.items ? e.dataTransfer.items.length : 0;
+  activeZone().classList.add('dragover');
+  if (uiState === 'empty') {
+    dropBigIcon.innerHTML = CLOUD_ICON;
+    dropBigTitle.textContent = "Let go — we've got them";
+    dropBigNote.innerHTML = n ? `${n} file${n !== 1 ? 's' : ''} ready to upload` : 'Ready to upload';
+  }
+});
+
+window.addEventListener('dragover', e => {
+  if (isFileDrag(e)) e.preventDefault();
+});
+
+window.addEventListener('dragleave', e => {
+  if (!isFileDrag(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) resetDropZone();
+});
+
+window.addEventListener('drop', e => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  resetDropZone();
+  uploadFiles(Array.from(e.dataTransfer.files));
+});
+
+function resetDropZone() {
+  dropBig.classList.remove('dragover');
+  dropPill.classList.remove('dragover');
+  dropBigIcon.innerHTML = CLIP_ICON;
+  dropBigTitle.textContent = 'Drop your files in here';
+  dropBigNote.innerHTML = 'or <u>pick them from your computer</u>';
 }
 
 // ── Render ────────────────────────────────────────────────────────────────────
+function setState(next) {
+  uiState = next;
+  render();
+}
+
+function readyCount() {
+  return fileOrder.filter(id => !fileRegistry[id]?.pending).length;
+}
+
+function render() {
+  app.dataset.state = uiState;
+  renderCards();
+  renderChrome();
+}
+
 function renderCards() {
   cardsCont.innerHTML = '';
 
@@ -129,73 +244,106 @@ function renderCards() {
     if (!f) return;
 
     const card = document.createElement('div');
-    card.className = 'card';
+    card.className = 'pm-card' + (f.pending ? ' pending' : '');
     card.dataset.id = id;
 
     if (f.pending) {
       card.innerHTML = `
-        <div class="card-thumb-placeholder">📄</div>
-        <div class="card-loading"><span class="spinner" style="border-color:rgba(0,0,0,.15);border-top-color:#0071e3"></span></div>
-        <div class="card-info">
-          <div class="card-name">${escHtml(f.filename)}</div>
-          <span class="card-type">...</span>
+        <div class="pm-thumb"><span class="pm-spinner-sm"></span></div>
+        <div class="pm-card-info">
+          <div class="pm-card-name">${escHtml(f.filename)}</div>
+          <div class="pm-card-meta"><span class="pm-tag pm-tag-muted">reading</span></div>
         </div>`;
     } else {
       const thumbSrc = f.thumbnail_url ? `${API_BASE}${f.thumbnail_url}` : null;
-      card.innerHTML = `
-        <div class="card-order">${idx + 1}</div>
-        ${thumbSrc
-          ? `<img class="card-thumb" src="${thumbSrc}" alt="${escHtml(f.filename)}" loading="lazy" />`
-          : `<div class="card-thumb-placeholder">${typeIcon(f.type)}</div>`}
-        <div class="card-info">
-          <div class="card-name" title="${escHtml(f.filename)}">${escHtml(f.filename)}</div>
-          <span class="card-type">${escHtml(f.type)}</span>
-        </div>
-        <button class="card-remove" title="Remove" onclick="removeFile('${id}')">✕</button>`;
+      const thumb = thumbSrc
+        ? `<img class="pm-thumb" src="${escHtml(thumbSrc)}" alt="${escHtml(f.filename)}" loading="lazy" />`
+        : `<div class="pm-thumb"><div class="pm-thumb-icon">${cardIcon(f.type)}</div></div>`;
+      const size = fmtBytes(f.size);
 
-      attachDragEvents(card, id);
+      card.innerHTML = `
+        ${thumb}
+        <div class="pm-order">${idx + 1}</div>
+        <button class="pm-x" data-remove="${escHtml(id)}" title="Remove ${escHtml(f.filename)}" aria-label="Remove ${escHtml(f.filename)}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>
+        </button>
+        <div class="pm-card-info">
+          <div class="pm-card-name" title="${escHtml(f.filename)}">${escHtml(f.filename)}</div>
+          <div class="pm-card-meta">
+            <span class="pm-tag">${escHtml((f.type || '').toLowerCase())}</span>
+            ${size ? `<span class="pm-card-size">${size}</span>` : ''}
+          </div>
+        </div>`;
+
+      if (uiState !== 'merging') attachDragEvents(card, id);
     }
 
     cardsCont.appendChild(card);
   });
-
-  const count = fileOrder.filter(id => !fileRegistry[id]?.pending).length;
-  fileCountEl.textContent = `${count} file${count !== 1 ? 's' : ''}`;
-
-  const hasFiles = fileOrder.length > 0;
-  fileList.classList.toggle('hidden', !hasFiles);
-  actions.classList.toggle('hidden', !hasFiles);
-  warningBanner.classList.add('hidden');
 }
 
-function typeIcon(type) {
-  const t = (type || '').toLowerCase();
-  if (['jpg','jpeg','png','gif','webp'].includes(t)) return '🖼️';
-  if (t === 'pdf') return '📄';
-  if (t === 'doc' || t === 'docx') return '📝';
-  return '📎';
+function renderChrome() {
+  const n = readyCount();
+  const hasCards = fileOrder.length > 0;
+
+  fileCountEl.textContent = uiState === 'uploading'
+    ? `Uploading ${fileOrder.filter(id => fileRegistry[id]?.pending).length} files`
+    : `${n} file${n !== 1 ? 's' : ''}`;
+
+  fileList.classList.toggle('hidden', !hasCards);
+  actions.classList.toggle('hidden', !hasCards);
+  foot.classList.toggle('hidden', uiState !== 'staged');
+
+  mergingBanner.classList.toggle('hidden', uiState !== 'merging');
+  const overTarget = uiState === 'done' && lastResult && !lastResult.compressed_to_target;
+  warningBanner.classList.toggle('hidden', !overTarget);
+  if (overTarget) warningSizeEl.textContent = `${lastResult.size_mb} MB`;
+
+  const merging = uiState === 'merging';
+  mergeBtn.disabled = merging || n === 0;
+  mergeSpinner.classList.toggle('hidden', !merging);
+  mergeIcon.classList.toggle('hidden', merging);
+  mergeLabel.textContent = merging
+    ? 'Merging…'
+    : (uiState === 'done' ? 'Download again' : 'Merge & download');
+
+  if (uiState === 'done') {
+    titleEl.textContent = 'Merged';
+    subEl.textContent = `${lastResult.pages} page${lastResult.pages !== 1 ? 's' : ''} · ${lastResult.size_mb} MB · downloading now`;
+  } else {
+    titleEl.textContent = 'PDF Merger';
+    if (uiState === 'merging') {
+      subEl.textContent = `Stitching ${n} file${n !== 1 ? 's' : ''} together and compressing.`;
+    } else if (uiState === 'staged' && n > 0) {
+      subEl.textContent = `${n} file${n !== 1 ? 's' : ''}, in this order. Drag a card to move it.`;
+    } else {
+      subEl.textContent = 'Drop in PDFs, photos and Word docs. They come back out as one tidy, compressed PDF.';
+    }
+  }
+
+  dropPill.querySelector('#drop-pill-title').textContent =
+    errorCallout.classList.contains('hidden') ? 'Add more files' : 'Pick different files';
 }
 
-function escHtml(str) {
-  return String(str)
-    .replace(/&/g,'&amp;')
-    .replace(/</g,'&lt;')
-    .replace(/>/g,'&gt;')
-    .replace(/"/g,'&quot;');
-}
-
-// ── Remove ────────────────────────────────────────────────────────────────────
-function removeFile(id) {
+// ── Remove / clear ────────────────────────────────────────────────────────────
+cardsCont.addEventListener('click', e => {
+  const btn = e.target.closest('[data-remove]');
+  if (!btn) return;
+  e.stopPropagation();
+  const id = btn.dataset.remove;
   fileOrder = fileOrder.filter(fid => fid !== id);
   delete fileRegistry[id];
-  renderCards();
-}
+  lastResult = null;
+  setState(fileOrder.length ? 'staged' : 'empty');
+});
 
-function clearAll() {
+document.getElementById('clear-btn').addEventListener('click', () => {
   fileOrder = [];
   fileRegistry = {};
-  renderCards();
-}
+  lastResult = null;
+  clearError();
+  setState('empty');
+});
 
 // ── Drag-and-drop reorder ─────────────────────────────────────────────────────
 let dragSrcId = null;
@@ -207,19 +355,23 @@ function attachDragEvents(card, id) {
     dragSrcId = id;
     card.classList.add('dragging');
     e.dataTransfer.effectAllowed = 'move';
+    // Marks the payload as a reorder so the window-level file-drop handler ignores it.
+    e.dataTransfer.setData('text/plain', id);
   });
 
   card.addEventListener('dragend', () => {
     dragSrcId = null;
     card.classList.remove('dragging');
-    document.querySelectorAll('.card.drag-over').forEach(c => c.classList.remove('drag-over'));
+    document.querySelectorAll('.pm-card.drag-over').forEach(c => c.classList.remove('drag-over'));
   });
 
   card.addEventListener('dragover', e => {
+    if (!dragSrcId) return;
     e.preventDefault();
+    e.stopPropagation();
     e.dataTransfer.dropEffect = 'move';
-    if (dragSrcId && dragSrcId !== id) {
-      document.querySelectorAll('.card.drag-over').forEach(c => c.classList.remove('drag-over'));
+    if (dragSrcId !== id) {
+      document.querySelectorAll('.pm-card.drag-over').forEach(c => c.classList.remove('drag-over'));
       card.classList.add('drag-over');
     }
   });
@@ -227,9 +379,11 @@ function attachDragEvents(card, id) {
   card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
 
   card.addEventListener('drop', e => {
+    if (!dragSrcId) return;
     e.preventDefault();
+    e.stopPropagation();
     card.classList.remove('drag-over');
-    if (!dragSrcId || dragSrcId === id) return;
+    if (dragSrcId === id) return;
 
     const srcIdx = fileOrder.indexOf(dragSrcId);
     const dstIdx = fileOrder.indexOf(id);
@@ -237,22 +391,25 @@ function attachDragEvents(card, id) {
 
     fileOrder.splice(srcIdx, 1);
     fileOrder.splice(dstIdx, 0, dragSrcId);
-    renderCards();
+    render();
   });
 }
 
 // ── Merge ─────────────────────────────────────────────────────────────────────
-async function mergeFiles() {
-  const validOrder = fileOrder.filter(id => !fileRegistry[id]?.pending);
-  if (validOrder.length === 0) {
-    alert('No files to merge.');
+mergeBtn.addEventListener('click', async () => {
+  if (uiState === 'done' && lastResult) {
+    window.location.href = `${API_BASE}/download/${sessionId}/${lastResult.job_id}`;
     return;
   }
 
-  mergeBtn.disabled = true;
-  mergeLabel.textContent = 'Merging…';
-  mergeSpinner.classList.remove('hidden');
-  warningBanner.classList.add('hidden');
+  const validOrder = fileOrder.filter(id => !fileRegistry[id]?.pending);
+  if (validOrder.length === 0) {
+    showError('Nothing to merge', 'Add at least one file first.');
+    return;
+  }
+
+  clearError();
+  setState('merging');
 
   try {
     const res = await fetch(`${API_BASE}/merge`, {
@@ -266,21 +423,13 @@ async function mergeFiles() {
       throw new Error(err.detail || 'Merge failed');
     }
 
-    const data = await res.json();
-
-    if (!data.compressed_to_target) {
-      warningSizeEl.textContent = `${data.size_mb} MB`;
-      warningBanner.classList.remove('hidden');
-    }
-
-    // Trigger download
-    window.location.href = `${API_BASE}/download/${sessionId}/${data.job_id}`;
-
+    lastResult = await res.json();
+    setState('done');
+    window.location.href = `${API_BASE}/download/${sessionId}/${lastResult.job_id}`;
   } catch (err) {
-    alert(`Merge error: ${err.message}`);
-  } finally {
-    mergeBtn.disabled = false;
-    mergeLabel.textContent = 'Merge & Download PDF';
-    mergeSpinner.classList.add('hidden');
+    showError("That merge didn't work", err.message, () => mergeBtn.click());
+    setState('staged');
   }
-}
+});
+
+render();
