@@ -10,18 +10,18 @@ from PIL import Image
 from config import MAX_OUTPUT_BYTES
 
 
+# Quality floor: 96dpi/q50. Below that a handwritten note or a stamped
+# signature stops being readable, and an illegible referral that fits is worse
+# than an oversized one the user can still fix by dropping an attachment —
+# which is what the frontend asks them to do when nothing here fits.
 IMAGE_RECOMPRESSION_PASSES = [
     ("image_jpeg_150dpi_q75", 150, 75, False),
     ("image_jpeg_120dpi_q65", 120, 65, False),
     ("image_jpeg_96dpi_q55", 96, 55, False),
-    ("image_jpeg_72dpi_q45", 72, 45, False),
-    ("image_gray_72dpi_q40", 72, 40, True),
 ]
 
 PAGE_RASTER_PASSES = [
     ("page_raster_96dpi_q50", 96, 50, False),
-    ("page_raster_72dpi_q42", 72, 42, False),
-    ("page_raster_gray_72dpi_q38", 72, 38, True),
 ]
 
 
@@ -41,26 +41,82 @@ def compress_to_target(input_path: Path, max_bytes: int = MAX_OUTPUT_BYTES) -> d
     if os.path.getsize(current) <= max_bytes:
         return _result(current, input_path, passes_applied, True)
 
-    for label, target_dpi, quality, grayscale in IMAGE_RECOMPRESSION_PASSES:
-        candidate = input_path.with_name(f"compressed_{label}.pdf")
-        _pass_recompress_images(current, candidate, target_dpi, quality, grayscale)
-        current = _accept_smaller_candidate(current, candidate, label, passes_applied)
+    current = _finest_fitting_pass(
+        current,
+        input_path,
+        IMAGE_RECOMPRESSION_PASSES,
+        _pass_recompress_images,
+        max_bytes,
+        passes_applied,
+    )
 
-        if os.path.getsize(current) <= max_bytes:
-            return _result(current, input_path, passes_applied, True)
+    if os.path.getsize(current) <= max_bytes:
+        return _result(current, input_path, passes_applied, True)
 
     # Last resort: flatten pages to JPEG images. This loses selectable text, but
     # is much more effective for scan-heavy PDFs that still exceed the limit.
-    for label, target_dpi, quality, grayscale in PAGE_RASTER_PASSES:
-        candidate = input_path.with_name(f"compressed_{label}.pdf")
-        _pass_rasterize_pages(current, candidate, target_dpi, quality, grayscale)
-        current = _accept_smaller_candidate(current, candidate, label, passes_applied)
-
-        if os.path.getsize(current) <= max_bytes:
-            return _result(current, input_path, passes_applied, True)
+    current = _finest_fitting_pass(
+        current,
+        input_path,
+        PAGE_RASTER_PASSES,
+        _pass_rasterize_pages,
+        max_bytes,
+        passes_applied,
+    )
 
     reached_target = os.path.getsize(current) <= max_bytes
     return _result(current, input_path, passes_applied, reached_target)
+
+
+def _finest_fitting_pass(
+    base: Path,
+    input_path: Path,
+    passes: list,
+    render,
+    max_bytes: int,
+    passes_applied: List[str],
+) -> Path:
+    """Binary-search the rung list for the finest rung whose output still fits.
+
+    Every rung re-encodes from `base`, never from the previous rung's output:
+    chaining them stacked generational JPEG loss for no extra saving. Walking
+    the rungs top-down also overshot — it stopped at the first rung under the
+    limit, which is the first rung *rendered*, not the best one.
+    """
+    # ponytail: rungs are ordered finest-first so size is *roughly* monotonic;
+    # bisection can miss a fitting rung if it isn't. Rendering all of them is
+    # the upgrade path if that ever shows up.
+    lo, hi = 0, len(passes) - 1
+    fits = None
+    smallest = None
+
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        label, target_dpi, quality, grayscale = passes[mid]
+        candidate = input_path.with_name(f"compressed_{label}.pdf")
+
+        try:
+            render(base, candidate, target_dpi, quality, grayscale)
+        except Exception:
+            candidate.unlink(missing_ok=True)
+            lo = mid + 1
+            continue
+
+        size = os.path.getsize(candidate)
+        if smallest is None or size < os.path.getsize(smallest[1]):
+            smallest = (label, candidate)
+
+        if size <= max_bytes:
+            fits = (label, candidate)
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    chosen = fits or smallest
+    if chosen is None:
+        return base
+
+    return _accept_smaller_candidate(base, chosen[1], chosen[0], passes_applied)
 
 
 def _result(current: Path, input_path: Path, passes: List[str], reached: bool) -> dict:
@@ -88,6 +144,13 @@ def _result(current: Path, input_path: Path, passes: List[str], reached: bool) -
 
 def _pass1_lossless(src: Path, dst: Path):
     with fitz.open(str(src)) as doc:
+        try:
+            # Lossless, and the only thing that helps a text-heavy LibreOffice
+            # conversion — those embed whole font files and shrink at no rung.
+            doc.subset_fonts()
+        except Exception:
+            pass
+
         doc.save(
             str(dst),
             garbage=4,
@@ -110,6 +173,9 @@ def _pass_recompress_images(
 
         for xref, target in image_targets.items():
             try:
+                if _already_small_enough(doc, xref, target, grayscale):
+                    continue
+
                 pix = fitz.Pixmap(doc, xref)
                 stream = _compressed_jpeg_stream(
                     pix,
@@ -141,6 +207,12 @@ def _pass_rasterize_pages(
         matrix = fitz.Matrix(target_dpi / 72, target_dpi / 72)
 
         for page in src_doc:
+            # A page with real text is already cheap and rasterizing it only
+            # destroys the text layer. Copy those through untouched.
+            if page.get_text("text").strip():
+                out_doc.insert_pdf(src_doc, from_page=page.number, to_page=page.number)
+                continue
+
             pix = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
             image = pix.pil_image()
             stream = _image_to_jpeg_stream(image, quality, grayscale)
@@ -193,6 +265,39 @@ def _collect_image_targets(doc: fitz.Document, target_dpi: int) -> Dict[int, dic
                 target["short_px"] = max(target["short_px"], short_px)
 
     return targets
+
+
+def _already_small_enough(
+    doc: fitz.Document,
+    xref: int,
+    target: dict,
+    grayscale: bool,
+) -> bool:
+    """True for a JPEG that is already at or below the rung's resolution.
+
+    Re-encoding one of those saves close to nothing and loses a generation of
+    quality every rung. Grayscale rungs still have work to do, so they never
+    skip.
+    """
+    if grayscale:
+        return False
+
+    try:
+        info = doc.extract_image(xref)
+    except Exception:
+        return False
+
+    if info.get("ext") != "jpeg":
+        return False
+
+    width, height = info.get("width", 0), info.get("height", 0)
+    if not width or not height:
+        return False
+
+    return (
+        max(width, height) <= target["long_px"]
+        and min(width, height) <= target["short_px"]
+    )
 
 
 def _image_rects(page: fitz.Page, xref: int):

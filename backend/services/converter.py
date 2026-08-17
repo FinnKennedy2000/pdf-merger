@@ -7,6 +7,7 @@ import img2pdf
 from PIL import Image, ImageOps
 
 from config import IMAGE_EXTS
+from services.compressor import _normalize_image
 
 
 async def convert_to_pdf(source: Path, dest_dir: Path) -> Path:
@@ -27,24 +28,25 @@ async def convert_to_pdf(source: Path, dest_dir: Path) -> Path:
 def _image_to_pdf(source: Path, out_path: Path) -> Path:
     ext = source.suffix.lower()
 
-    with Image.open(source) as img:
-        # Fix EXIF rotation
-        img = ImageOps.exif_transpose(img)
+    if _is_passthrough_jpeg(source):
+        # img2pdf embeds the JPEG stream verbatim. Re-encoding it at q90 first
+        # only threw away a generation of quality before the compressor ran.
+        normalized_path = source
+    else:
+        with Image.open(source) as img:
+            # Fix EXIF rotation
+            img = ImageOps.exif_transpose(img)
 
-        if ext in (".gif", ".tif", ".tiff"):
-            # Use first frame only
-            img.seek(0)
-            img = img.convert("RGBA")
+            if ext in (".gif", ".tif", ".tiff"):
+                # Use first frame only
+                img.seek(0)
 
-        # img2pdf needs JPEG or PNG; convert to PNG for safety
-        if img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGBA")
-            normalized_path = out_path.with_suffix(".png")
-            img.save(normalized_path, "PNG")
-        else:
-            img = img.convert("RGB")
+            # Alpha used to become a full-resolution lossless PNG — by far the
+            # biggest byte source in a merged doc. Flatten onto white and let it
+            # be a JPEG like everything else.
+            img = _normalize_image(img, grayscale=False)
             normalized_path = out_path.with_suffix(".jpg")
-            img.save(normalized_path, "JPEG", quality=90)
+            img.save(normalized_path, "JPEG", quality=90, optimize=True)
 
     with open(out_path, "wb") as f:
         f.write(img2pdf.convert(str(normalized_path)))
@@ -54,6 +56,22 @@ def _image_to_pdf(source: Path, out_path: Path) -> Path:
         normalized_path.unlink(missing_ok=True)
 
     return out_path
+
+
+def _is_passthrough_jpeg(source: Path) -> bool:
+    """A baseline JPEG needing no rotation can go straight into img2pdf."""
+    if source.suffix.lower() not in (".jpg", ".jpeg"):
+        return False
+
+    try:
+        with Image.open(source) as img:
+            if img.format != "JPEG" or img.mode not in ("RGB", "L"):
+                return False
+            exif = img.getexif()
+        # 0x0112 = Orientation. Anything but "normal" needs a real re-encode.
+        return exif.get(0x0112, 1) == 1
+    except Exception:
+        return False
 
 
 async def _docx_to_pdf(source: Path, dest_dir: Path) -> Path:

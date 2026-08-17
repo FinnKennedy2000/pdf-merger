@@ -29,12 +29,28 @@ class CompressToTargetTests(unittest.TestCase):
             self.assertTrue(result["compressed_to_target"])
             self.assertLess(result["size_bytes"], original_size)
             self.assertLessEqual(result["size_bytes"], 900_000)
-            self.assertIn("image_jpeg_150dpi_q75", result["passes_applied"])
+            # The ladder must land on the *finest* rung that fits, not the first
+            # one it happens to render — overshooting wastes real quality.
+            self.assertGreaterEqual(result["size_bytes"], 900_000 * 0.6)
 
             with fitz.open(output_pdf) as doc:
                 self.assertEqual(doc.page_count, 2)
                 self.assert_page_size(doc[0], width=595, height=842)
                 self.assert_page_size(doc[1], width=842, height=595)
+
+    def test_refuses_to_go_below_the_quality_floor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            input_pdf = Path(tmp) / "image_heavy.pdf"
+            self._write_image_heavy_pdf(input_pdf)
+
+            # Far below anything 96dpi/q50 can reach: it must give up and say
+            # so rather than shipping an unreadable document.
+            result = compress_to_target(input_pdf, max_bytes=20_000)
+
+            self.assertFalse(result["compressed_to_target"])
+            self.assertTrue(Path(result["path"]).exists())
+            with fitz.open(result["path"]) as doc:
+                self.assertEqual(doc.page_count, 2)
 
     def _write_image_heavy_pdf(self, path: Path):
         doc = fitz.open()
