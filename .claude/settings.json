@@ -1,0 +1,21 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "case \"$CLAUDE_FILE_PATHS\" in *backend/*.py*) cd \"$CLAUDE_PROJECT_DIR/backend\" && \"$CLAUDE_PROJECT_DIR/.venv/bin/python\" -m unittest discover tests 2>&1 | tail -20;; esac",
+            "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "graphify update \"$CLAUDE_PROJECT_DIR\" >/dev/null 2>&1 || true",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

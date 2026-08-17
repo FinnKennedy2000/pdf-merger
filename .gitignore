@@ -6,3 +6,12 @@ venv/
 backend/tmp/
 *.egg-info/
 .DS_Store
+
+# generated test fixtures (recreate: python tests/make_fixtures.py)
+backend/tests/fixtures/
+
+# generated / machine-local agent state
+graphify-out/
+.serena/
+.remember/
+.claude/settings.local.json
