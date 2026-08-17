@@ -1,11 +1,28 @@
 import os
 import shutil
+from io import BytesIO
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 
 import fitz  # pymupdf
+from PIL import Image
 
 from config import MAX_OUTPUT_BYTES
+
+
+IMAGE_RECOMPRESSION_PASSES = [
+    ("image_jpeg_150dpi_q75", 150, 75, False),
+    ("image_jpeg_120dpi_q65", 120, 65, False),
+    ("image_jpeg_96dpi_q55", 96, 55, False),
+    ("image_jpeg_72dpi_q45", 72, 45, False),
+    ("image_gray_72dpi_q40", 72, 40, True),
+]
+
+PAGE_RASTER_PASSES = [
+    ("page_raster_96dpi_q50", 96, 50, False),
+    ("page_raster_72dpi_q42", 72, 42, False),
+    ("page_raster_gray_72dpi_q38", 72, 38, True),
+]
 
 
 def compress_to_target(input_path: Path, max_bytes: int = MAX_OUTPUT_BYTES) -> dict:
@@ -24,38 +41,23 @@ def compress_to_target(input_path: Path, max_bytes: int = MAX_OUTPUT_BYTES) -> d
     if os.path.getsize(current) <= max_bytes:
         return _result(current, input_path, passes_applied, True)
 
-    # Pass 2a: Reduce image DPI to 150
-    p2a_out = input_path.with_name("compressed_p2a.pdf")
-    _pass2_resample_images(current, p2a_out, target_dpi=150)
-    current = p2a_out
-    passes_applied.append("image_dpi_150")
+    for label, target_dpi, quality, grayscale in IMAGE_RECOMPRESSION_PASSES:
+        candidate = input_path.with_name(f"compressed_{label}.pdf")
+        _pass_recompress_images(current, candidate, target_dpi, quality, grayscale)
+        current = _accept_smaller_candidate(current, candidate, label, passes_applied)
 
-    if os.path.getsize(current) <= max_bytes:
-        return _result(current, input_path, passes_applied, True)
+        if os.path.getsize(current) <= max_bytes:
+            return _result(current, input_path, passes_applied, True)
 
-    # Pass 2b: Reduce image DPI to 96
-    p2b_out = input_path.with_name("compressed_p2b.pdf")
-    _pass2_resample_images(current, p2b_out, target_dpi=96)
-    current = p2b_out
-    passes_applied.append("image_dpi_96")
+    # Last resort: flatten pages to JPEG images. This loses selectable text, but
+    # is much more effective for scan-heavy PDFs that still exceed the limit.
+    for label, target_dpi, quality, grayscale in PAGE_RASTER_PASSES:
+        candidate = input_path.with_name(f"compressed_{label}.pdf")
+        _pass_rasterize_pages(current, candidate, target_dpi, quality, grayscale)
+        current = _accept_smaller_candidate(current, candidate, label, passes_applied)
 
-    if os.path.getsize(current) <= max_bytes:
-        return _result(current, input_path, passes_applied, True)
-
-    # Pass 2c: Reduce image DPI to 72
-    p2c_out = input_path.with_name("compressed_p2c.pdf")
-    _pass2_resample_images(current, p2c_out, target_dpi=72)
-    current = p2c_out
-    passes_applied.append("image_dpi_72")
-
-    if os.path.getsize(current) <= max_bytes:
-        return _result(current, input_path, passes_applied, True)
-
-    # Pass 3: Convert to grayscale
-    p3_out = input_path.with_name("compressed_p3.pdf")
-    _pass3_grayscale(current, p3_out)
-    current = p3_out
-    passes_applied.append("grayscale")
+        if os.path.getsize(current) <= max_bytes:
+            return _result(current, input_path, passes_applied, True)
 
     reached_target = os.path.getsize(current) <= max_bytes
     return _result(current, input_path, passes_applied, reached_target)
@@ -66,8 +68,14 @@ def _result(current: Path, input_path: Path, passes: List[str], reached: bool) -
     final_path = input_path.with_name("merged_final.pdf")
     shutil.move(str(current), str(final_path))
     # Clean up intermediate files
-    for name in ["compressed_p1.pdf", "compressed_p2a.pdf", "compressed_p2b.pdf",
-                 "compressed_p2c.pdf", "compressed_p3.pdf"]:
+    intermediate_names = ["compressed_p1.pdf"]
+    intermediate_names.extend(
+        f"compressed_{label}.pdf" for label, *_ in IMAGE_RECOMPRESSION_PASSES
+    )
+    intermediate_names.extend(
+        f"compressed_{label}.pdf" for label, *_ in PAGE_RASTER_PASSES
+    )
+    for name in intermediate_names:
         p = input_path.with_name(name)
         p.unlink(missing_ok=True)
     return {
@@ -79,74 +87,191 @@ def _result(current: Path, input_path: Path, passes: List[str], reached: bool) -
 
 
 def _pass1_lossless(src: Path, dst: Path):
-    doc = fitz.open(str(src))
-    doc.save(
-        str(dst),
-        garbage=4,
-        deflate=True,
-        deflate_images=True,
-        deflate_fonts=True,
+    with fitz.open(str(src)) as doc:
+        doc.save(
+            str(dst),
+            garbage=4,
+            deflate=True,
+            deflate_images=True,
+            deflate_fonts=True,
+            use_objstms=1,
+        )
+
+
+def _pass_recompress_images(
+    src: Path,
+    dst: Path,
+    target_dpi: int,
+    quality: int,
+    grayscale: bool,
+):
+    with fitz.open(str(src)) as doc:
+        image_targets = _collect_image_targets(doc, target_dpi)
+
+        for xref, target in image_targets.items():
+            try:
+                pix = fitz.Pixmap(doc, xref)
+                stream = _compressed_jpeg_stream(
+                    pix,
+                    target["long_px"],
+                    target["short_px"],
+                    quality,
+                    grayscale,
+                )
+                original_size = _xref_stream_size(doc, xref)
+                if stream and (original_size is None or len(stream) < original_size):
+                    target["page"].replace_image(xref, stream=stream)
+            except Exception:
+                continue
+
+        doc.save(str(dst), garbage=4, deflate=True, deflate_fonts=True, use_objstms=1)
+
+
+def _pass_rasterize_pages(
+    src: Path,
+    dst: Path,
+    target_dpi: int,
+    quality: int,
+    grayscale: bool,
+):
+    src_doc = fitz.open(str(src))
+    out_doc = fitz.open()
+
+    try:
+        matrix = fitz.Matrix(target_dpi / 72, target_dpi / 72)
+
+        for page in src_doc:
+            pix = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+            image = pix.pil_image()
+            stream = _image_to_jpeg_stream(image, quality, grayscale)
+
+            rect = page.rect
+            out_page = out_doc.new_page(width=rect.width, height=rect.height)
+            out_page.insert_image(out_page.rect, stream=stream)
+
+        out_doc.save(str(dst), garbage=4, deflate=True, use_objstms=1)
+    finally:
+        out_doc.close()
+        src_doc.close()
+
+
+def _accept_smaller_candidate(
+    current: Path,
+    candidate: Path,
+    label: str,
+    passes_applied: List[str],
+) -> Path:
+    if candidate.exists() and os.path.getsize(candidate) < os.path.getsize(current):
+        passes_applied.append(label)
+        return candidate
+
+    candidate.unlink(missing_ok=True)
+    return current
+
+
+def _collect_image_targets(doc: fitz.Document, target_dpi: int) -> Dict[int, dict]:
+    targets: Dict[int, dict] = {}
+
+    for page in doc:
+        for img_info in page.get_images(full=True):
+            xref = img_info[0]
+            rects = _image_rects(page, xref)
+            if not rects:
+                rects = [page.rect]
+
+            for rect in rects:
+                width_px = max(1, int((abs(rect.width) / 72) * target_dpi))
+                height_px = max(1, int((abs(rect.height) / 72) * target_dpi))
+                long_px = max(width_px, height_px)
+                short_px = min(width_px, height_px)
+
+                target = targets.setdefault(
+                    xref,
+                    {"page": page, "long_px": 1, "short_px": 1},
+                )
+                target["long_px"] = max(target["long_px"], long_px)
+                target["short_px"] = max(target["short_px"], short_px)
+
+    return targets
+
+
+def _image_rects(page: fitz.Page, xref: int):
+    try:
+        return page.get_image_rects(xref)
+    except Exception:
+        return []
+
+
+def _compressed_jpeg_stream(
+    pix: fitz.Pixmap,
+    long_px: int,
+    short_px: int,
+    quality: int,
+    grayscale: bool,
+) -> bytes:
+    image = pix.pil_image()
+    image = _normalize_image(image, grayscale)
+
+    image_long = max(image.size)
+    image_short = min(image.size)
+    scale = min(1.0, long_px / image_long, short_px / image_short)
+
+    if scale < 0.995:
+        new_size = (
+            max(1, int(image.width * scale)),
+            max(1, int(image.height * scale)),
+        )
+        image = image.resize(new_size, Image.Resampling.LANCZOS)
+
+    return _image_to_jpeg_stream(image, quality, grayscale)
+
+
+def _image_to_jpeg_stream(image: Image.Image, quality: int, grayscale: bool) -> bytes:
+    image = _normalize_image(image, grayscale)
+    out = BytesIO()
+    image.save(
+        out,
+        format="JPEG",
+        quality=quality,
+        optimize=True,
+        progressive=True,
     )
-    doc.close()
+    return out.getvalue()
 
 
-def _pass2_resample_images(src: Path, dst: Path, target_dpi: int):
-    doc = fitz.open(str(src))
+def _normalize_image(image: Image.Image, grayscale: bool) -> Image.Image:
+    if grayscale:
+        return image.convert("L")
 
-    for page in doc:
-        image_list = page.get_images(full=True)
-        for img_info in image_list:
-            xref = img_info[0]
-            try:
-                pix = fitz.Pixmap(doc, xref)
-                if pix.n > 4:
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
+    if image.mode in ("RGBA", "LA") or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, "white")
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
 
-                rect = page.rect
-                page_width_pt = rect.width
-                page_height_pt = rect.height
+    if image.mode not in ("RGB", "L"):
+        return image.convert("RGB")
 
-                current_w = pix.width
-                current_h = pix.height
-
-                expected_w_at_target = int((page_width_pt / 72) * target_dpi)
-                expected_h_at_target = int((page_height_pt / 72) * target_dpi)
-
-                if current_w > expected_w_at_target or current_h > expected_h_at_target:
-                    scale = min(
-                        expected_w_at_target / current_w,
-                        expected_h_at_target / current_h,
-                    )
-                    new_w = max(1, int(current_w * scale))
-                    new_h = max(1, int(current_h * scale))
-                    pix = pix.scale_to(new_w, new_h)
-                    page.replace_image(xref, pixmap=pix)
-
-                pix = None
-            except Exception:
-                continue
-
-    doc.save(str(dst), garbage=4, deflate=True)
-    doc.close()
+    return image
 
 
-def _pass3_grayscale(src: Path, dst: Path):
-    doc = fitz.open(str(src))
+def _xref_stream_size(doc: fitz.Document, xref: int) -> Optional[int]:
+    try:
+        stream = doc.xref_stream_raw(xref)
+    except Exception:
+        stream = None
 
-    for page in doc:
-        image_list = page.get_images(full=True)
-        for img_info in image_list:
-            xref = img_info[0]
-            try:
-                pix = fitz.Pixmap(doc, xref)
-                if pix.n > 4:
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
-                gray = fitz.Pixmap(fitz.csGRAY, pix)
-                page.replace_image(xref, pixmap=gray)
-                gray = None
-                pix = None
-            except Exception:
-                continue
+    if stream:
+        return len(stream)
 
-    doc.save(str(dst), garbage=4, deflate=True)
-    doc.close()
+    try:
+        stream = doc.xref_stream(xref)
+    except Exception:
+        return None
+
+    if stream:
+        return len(stream)
+
+    return None
