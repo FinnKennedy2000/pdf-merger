@@ -108,6 +108,21 @@
 
   </div>
 
+  <dialog class="pm-dialog" id="name-dialog">
+    <form method="dialog">
+      <h2 class="pm-dialog-title">Name your PDF</h2>
+      <p class="pm-dialog-note">This is what the downloaded file will be called.</p>
+      <label class="pm-field">
+        <span class="pm-field-label">File name</span>
+        <input type="text" id="name-input" class="pm-input" maxlength="120" autocomplete="off" required />
+      </label>
+      <div class="pm-dialog-actions">
+        <button class="pm-btn pm-btn-sm" value="ok" id="name-confirm">Merge &amp; download</button>
+        <button class="pm-ghost pm-ghost-sm" value="cancel" formnovalidate>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="app.js"></script>
 </body>
 </html>

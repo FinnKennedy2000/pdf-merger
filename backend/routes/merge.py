@@ -78,8 +78,26 @@ async def merge(req: MergeRequest):
     }
 
 
+def default_filename() -> str:
+    return f"DP REFERRAL {datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+
+
+def safe_filename(name: str | None) -> str:
+    """User-supplied download name -> a plain, single-segment '<something>.pdf'."""
+    if not name:
+        return default_filename()
+    # Drop directory separators and anything unprintable/header-breaking.
+    cleaned = "".join(c for c in name.replace("/", " ").replace("\\", " ") if c.isprintable())
+    cleaned = cleaned.strip(" .")[:120].strip()
+    if not cleaned:
+        return default_filename()
+    if not cleaned.lower().endswith(".pdf"):
+        cleaned += ".pdf"
+    return cleaned
+
+
 @router.get("/download/{session_id}/{job_id}")
-def download(session_id: str, job_id: str, background_tasks: BackgroundTasks):
+def download(session_id: str, job_id: str, background_tasks: BackgroundTasks, name: str | None = None):
     job = session_store.get_job(session_id, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -88,12 +106,9 @@ def download(session_id: str, job_id: str, background_tasks: BackgroundTasks):
     if not pdf_path.exists():
         raise HTTPException(status_code=404, detail="Output file not found")
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"DP REFERRAL {timestamp}.pdf"
-
+    # Starlette handles quoting/RFC-5987 encoding of the Content-Disposition header.
     return FileResponse(
         str(pdf_path),
         media_type="application/pdf",
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        filename=safe_filename(name),
     )

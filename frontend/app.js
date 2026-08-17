@@ -395,10 +395,37 @@ function attachDragEvents(card, id) {
   });
 }
 
+// ── Name dialog ───────────────────────────────────────────────────────────────
+const nameDialog = document.getElementById('name-dialog');
+const nameInput  = document.getElementById('name-input');
+
+function defaultName() {
+  const p = n => String(n).padStart(2, '0');
+  const d = new Date();
+  return `DP REFERRAL ${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_`
+       + `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+// Resolves to the chosen name, or null if the user cancelled.
+function askName() {
+  nameInput.value = defaultName();
+  nameDialog.showModal();
+  nameInput.select();
+  return new Promise(resolve => {
+    nameDialog.addEventListener('close', () => {
+      resolve(nameDialog.returnValue === 'ok' ? nameInput.value.trim() : null);
+    }, { once: true });
+  });
+}
+
+function downloadUrl(result) {
+  return `${API_BASE}/download/${sessionId}/${result.job_id}?name=${encodeURIComponent(result.name)}`;
+}
+
 // ── Merge ─────────────────────────────────────────────────────────────────────
 mergeBtn.addEventListener('click', async () => {
   if (uiState === 'done' && lastResult) {
-    window.location.href = `${API_BASE}/download/${sessionId}/${lastResult.job_id}`;
+    window.location.href = downloadUrl(lastResult);
     return;
   }
 
@@ -407,6 +434,9 @@ mergeBtn.addEventListener('click', async () => {
     showError('Nothing to merge', 'Add at least one file first.');
     return;
   }
+
+  const chosenName = await askName();
+  if (chosenName === null) return;
 
   clearError();
   setState('merging');
@@ -423,9 +453,9 @@ mergeBtn.addEventListener('click', async () => {
       throw new Error(err.detail || 'Merge failed');
     }
 
-    lastResult = await res.json();
+    lastResult = { ...await res.json(), name: chosenName };
     setState('done');
-    window.location.href = `${API_BASE}/download/${sessionId}/${lastResult.job_id}`;
+    window.location.href = downloadUrl(lastResult);
   } catch (err) {
     showError("That merge didn't work", err.message, () => mergeBtn.click());
     setState('staged');

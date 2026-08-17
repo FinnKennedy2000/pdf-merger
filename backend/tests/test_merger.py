@@ -57,5 +57,18 @@ class MergePdfsTests(unittest.TestCase):
         self.assertAlmostEqual(page.rect.height, height)
 
 
+class SafeFilenameTests(unittest.TestCase):
+    def test_sanitises_user_supplied_names(self):
+        from routes.merge import safe_filename
+
+        self.assertEqual(safe_filename("Referral 42"), "Referral 42.pdf")
+        self.assertEqual(safe_filename("already.pdf"), "already.pdf")
+        self.assertEqual(safe_filename("../../etc/passwd"), "etc passwd.pdf")
+        self.assertEqual(safe_filename('bad"name\nhere'), 'bad"namehere.pdf')
+        self.assertTrue(safe_filename("  ..  ").startswith("DP REFERRAL "))
+        self.assertTrue(safe_filename(None).endswith(".pdf"))
+        self.assertEqual(len(safe_filename("x" * 500)), 124)
+
+
 if __name__ == "__main__":
     unittest.main()
