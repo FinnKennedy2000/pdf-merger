@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from config import ALLOWED_EXTS
 from services import session_store
-from services.converter import convert_to_pdf
+from services.converter import convert_to_pdf, eml_attachments
 from services.thumbnailer import generate_thumbnail
 
 router = APIRouter()
@@ -45,6 +45,8 @@ async def upload_files(
             record = await _process_single_file(orig_path, file_id, upload.filename, sdir, x_session_id)
             if record:
                 results.append(record)
+            if ext == ".eml":
+                results.extend(await _process_eml_attachments(orig_path, sdir, x_session_id))
 
     return JSONResponse(content=results)
 
@@ -103,5 +105,26 @@ async def _process_zip(zip_path: Path, sdir: Path, session_id: str) -> list:
             record = await _process_single_file(dest, file_id, safe_name, sdir, session_id)
             if record:
                 results.append(record)
+
+    return results
+
+
+async def _process_eml_attachments(eml_path: Path, sdir: Path, session_id: str) -> list:
+    """Fan an email's attachments out into their own files, like a .zip."""
+    results = []
+
+    for name, payload in eml_attachments(eml_path):
+        safe_name = Path(name).name
+        ext = Path(safe_name).suffix.lower()
+        if not safe_name or ext not in ALLOWED_EXTS or ext in (".zip", ".eml"):
+            continue
+
+        file_id = uuid.uuid4().hex
+        dest = sdir / "originals" / f"{file_id}{ext}"
+        dest.write_bytes(payload)
+
+        record = await _process_single_file(dest, file_id, safe_name, sdir, session_id)
+        if record:
+            results.append(record)
 
     return results

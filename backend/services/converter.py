@@ -1,4 +1,8 @@
 import asyncio
+import email
+import email.policy
+import html
+from html.parser import HTMLParser
 import shutil
 import uuid
 from pathlib import Path
@@ -18,6 +22,8 @@ async def convert_to_pdf(source: Path, dest_dir: Path) -> Path:
         return _image_to_pdf(source, out_path)
     elif ext in (".doc", ".docx", ".rtf"):
         return await _docx_to_pdf(source, dest_dir)
+    elif ext == ".eml":
+        return await _eml_to_pdf(source, dest_dir)
     elif ext == ".pdf":
         shutil.copy2(source, out_path)
         return out_path
@@ -109,3 +115,89 @@ async def _docx_to_pdf(source: Path, dest_dir: Path) -> Path:
         raise RuntimeError(f"LibreOffice did not produce output for {source.name}")
 
     return out_path
+
+
+async def _eml_to_pdf(source: Path, dest_dir: Path) -> Path:
+    """Render an email's headers + body as HTML, then let LibreOffice make the PDF.
+
+    Attachments are handled upstream in the upload route, which fans them out
+    into their own files the way a .zip does.
+    """
+    msg = email.message_from_bytes(source.read_bytes(), policy=email.policy.default)
+
+    html_path = dest_dir / (source.stem + ".html")
+    html_path.write_text(_eml_html(msg), encoding="utf-8", errors="replace")
+    try:
+        return await _docx_to_pdf(html_path, dest_dir)
+    finally:
+        html_path.unlink(missing_ok=True)
+
+
+def _eml_html(msg: email.message.EmailMessage) -> str:
+    header_rows = "".join(
+        f"<tr><td><b>{name}</b></td><td>{html.escape(str(msg[name]))}</td></tr>"
+        for name in ("From", "To", "Cc", "Date", "Subject")
+        if msg[name]
+    )
+
+    body = msg.get_body(preferencelist=("html", "plain"))
+    if body is None:
+        body_html = ""
+    elif body.get_content_subtype() == "html":
+        body_html = _scrub_html(body.get_content())
+    else:
+        body_html = f"<pre>{html.escape(body.get_content())}</pre>"
+
+    return f'<meta charset="utf-8"><table>{header_rows}</table><hr>{body_html}'
+
+
+# Email bodies are untrusted. LibreOffice will happily fetch whatever the HTML
+# points at while rendering — remote URLs (SSRF, read receipts) and file:// paths
+# (local disclosure into the output PDF) alike. Keep the text and basic
+# formatting, drop every tag that can reference a resource and every attribute.
+_KEEP_TAGS = {
+    "p", "br", "div", "span", "b", "strong", "i", "em", "u", "s", "sub", "sup",
+    "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl", "dt", "dd",
+    "blockquote", "pre", "code", "hr", "table", "thead", "tbody", "tr", "td", "th",
+}
+_DROP_CONTENT_TAGS = {"script", "style", "head", "title"}
+
+
+class _HtmlScrubber(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._muted = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _DROP_CONTENT_TAGS:
+            self._muted += 1
+        elif not self._muted and tag in _KEEP_TAGS:
+            self.parts.append(f"<{tag}>")
+
+    def handle_endtag(self, tag):
+        if tag in _DROP_CONTENT_TAGS:
+            self._muted = max(0, self._muted - 1)
+        elif not self._muted and tag in _KEEP_TAGS:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self._muted:
+            self.parts.append(html.escape(data))
+
+
+def _scrub_html(raw: str) -> str:
+    scrubber = _HtmlScrubber()
+    scrubber.feed(raw)
+    scrubber.close()
+    return "".join(scrubber.parts)
+
+
+def eml_attachments(source: Path):
+    """Yield (filename, bytes) for each real attachment in an .eml."""
+    msg = email.message_from_bytes(source.read_bytes(), policy=email.policy.default)
+    for part in msg.iter_attachments():
+        name = part.get_filename()
+        payload = part.get_payload(decode=True)
+        if name and payload:
+            yield name, payload
